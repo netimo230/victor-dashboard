@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Victor · Dashboard</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Syne:wght@400;600;700;800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, addDoc, serverTimestamp, query, orderBy } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyCY8FTQYkTASArm81T57htkjh0Hnm92L34",
+    authDomain: "victor-dashboard-4975d.firebaseapp.com",
+    projectId: "victor-dashboard-4975d",
+    storageBucket: "victor-dashboard-4975d.firebasestorage.app",
+    messagingSenderId: "994371291003",
+    appId: "1:994371291003:web:5cb5e6ce82c76300f49fde"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+
+  // ── State
+  let businesses = [];
+  let transactions = [];
+  let currentPage = 'business';
+  let currentFilter = 'Tous';
+  let editingBusinessId = null;
+  let financeStep = 1; // 1=montant, 2=categorie
+  let financeType = null;
+  let financeAmount = null;
+  let chartInstance = null;
+  let chartMode = 'monthly'; // monthly | category
+
+  const CATEGORIES = [
+    { id: 'investissement', label: 'Investissement', emoji: '📈' },
+    { id: 'nourriture',     label: 'Nourriture / Courses', emoji: '🛒' },
+    { id: 'imprevu',        label: 'Imprévu', emoji: '⚡' },
+    { id: 'ami',            label: 'Ami / Sortie', emoji: '🎉' },
+    { id: 'materiel',       label: 'Matériel / Tech', emoji: '💻' },
+    { id: 'loisirs',        label: 'Loisirs', emoji: '🎮' },
+    { id: 'business',       label: 'Business / Nétimo', emoji: '🚀' },
+    { id: 'autre',          label: 'Autre', emoji: '📦' },
+  ];
+
+  const DEFAULT_BUSINESSES = [
+    { emoji:'🤖', name:'Prompt Engineering',           cat:'IA',                  desc:"Créer et vendre des packs de prompts pour ChatGPT, Midjourney… via Gumroad ou Etsy. Crée une fois, vends indéfiniment.", tried:false },
+    { emoji:'📱', name:'Gestion des réseaux sociaux',  cat:'Services digitaux',   desc:"Gérer Instagram/Facebook/TikTok d'artisans ou commerçants locaux. Aucun outil payant indispensable.", tried:false },
+    { emoji:'📐', name:'Templates Notion/Canva',       cat:'Produits numériques', desc:"Templates Notion, Canva ou Figma vendus sur Gumroad ou Etsy. Travail unique, revenus récurrents.", tried:false },
+    { emoji:'🎨', name:'Presets photo/vidéo',          cat:'Produits numériques', desc:"Filtres Lightroom ou presets CapCut/DaVinci. Très populaires sur Etsy.", tried:false },
+    { emoji:'🖼️', name:'Illustrations IA sur Etsy',   cat:'IA',                  desc:"Générer des visuels avec Midjourney/Leonardo.ai et les vendre en print-on-demand. Zéro stock.", tried:false },
+    { emoji:'📖', name:'E-books / guides PDF',         cat:'Produits numériques', desc:"Rédiger un guide pratique sur Python, business en ligne pour ados… et le vendre automatiquement.", tried:false },
+    { emoji:'⌨️', name:'Ressources pour développeurs', cat:'Produits numériques', desc:"Snippets Python, composants UI, petits outils vendus sur Gumroad.", tried:false },
+    { emoji:'📰', name:'Newsletter de niche',          cat:'Création de contenu', desc:"Écrire régulièrement sur une niche via Substack ou Beehiiv. Abonnés payants.", tried:false },
+    { emoji:'🔗', name:'Blog + affiliation',           cat:'Revenus passifs',     desc:"Blog de niche avec liens affiliés Amazon. Chaque vente = commission automatique.", tried:false },
+    { emoji:'🖥️', name:'Création de sites IA',        cat:'IA',                  desc:"Framer AI, Durable ou Wix ADI pour créer des sites encore plus vite pour des artisans.", tried:false },
+  ];
+
+  // ─────────────────────────────────────────────
+  // FIREBASE LISTENERS
+  // ─────────────────────────────────────────────
+  function startListeners() {
+    // Businesses
+    let seeded = false;
+    onSnapshot(collection(db, 'businesses'), snap => {
+      if (snap.empty && !seeded) { seeded = true; seedBusinesses(); return; }
+      businesses = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (currentPage === 'business') renderBusinessPage();
+      setSyncStatus('ok');
+    });
+
+    // Transactions
+    const tq = query(collection(db, 'transactions'), orderBy('createdAt', 'asc'));
+    onSnapshot(tq, snap => {
+      transactions = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (currentPage === 'finance') renderFinancePage();
+      setSyncStatus('ok');
+    });
+  }
+
+  async function seedBusinesses() {
+    for (const b of DEFAULT_BUSINESSES) {
+      await addDoc(collection(db, 'businesses'), { ...b, createdAt: serverTimestamp() });
+    }
+  }
+
+  // ─────────────────────────────────────────────
+  // SYNC STATUS
+  // ─────────────────────────────────────────────
+  function setSyncStatus(state) {
+    const dot = document.getElementById('syncDot');
+    const txt = document.getElementById('syncTxt');
+    if (!dot) return;
+    if (state === 'ok')      { dot.style.background = '#c8f03c'; txt.textContent = 'Firebase · live'; }
+    if (state === 'syncing') { dot.style.background = '#f0a83c'; txt.textContent = 'sync...'; }
+    if (state === 'error')   { dot.style.background = '#f03c6a'; txt.textContent = 'erreur'; }
+  }
+
+  // ─────────────────────────────────────────────
+  // NAV
+  // ─────────────────────────────────────────────
+  window.goTo = function(page) {
+    currentPage = page;
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+    document.getElementById('pageBusiness').style.display = page === 'business' ? 'block' : 'none';
+    document.getElementById('pageFinance').style.display  = page === 'finance'  ? 'block' : 'none';
+    if (page === 'business') renderBusinessPage();
+    if (page === 'finance')  renderFinancePage();
+  }
+
+  // ─────────────────────────────────────────────
+  // ── BUSINESS PAGE
+  // ─────────────────────────────────────────────
+  function renderBusinessPage() {
+    renderBizStats();
+    renderBizFilters();
+    renderBizCards();
+  }
+
+  function renderBizStats() {
+    const total   = businesses.length;
+    const tried   = businesses.filter(b => b.tried).length;
+    const left    = total - tried;
+    document.getElementById('bizStats').innerHTML = `
+      <div class="stat"><div class="stat-num">${total}</div><div class="stat-label">idées</div></div>
+      <div class="stat"><div class="stat-num">${tried}</div><div class="stat-label">essayées</div></div>
+      <div class="stat"><div class="stat-num">${left}</div><div class="stat-label">à explorer</div></div>
+    `;
+  }
+
+  function renderBizFilters() {
+    const cats = [...new Set(businesses.map(b => b.cat))].filter(Boolean);
+    const all  = ['Tous', 'À essayer', 'Essayées', ...cats];
+    document.getElementById('bizFilters').innerHTML = all.map(f =>
+      `<button class="filter-btn ${f === currentFilter ? 'active' : ''}" onclick="window.setBizFilter('${f}')">${f}</button>`
+    ).join('');
+  }
+
+  window.setBizFilter = function(f) { currentFilter = f; renderBizFilters(); renderBizCards(); }
+
+  function getBizFiltered() {
+    if (currentFilter === 'Tous')      return businesses;
+    if (currentFilter === 'Essayées')  return businesses.filter(b => b.tried);
+    if (currentFilter === 'À essayer') return businesses.filter(b => !b.tried);
+    return businesses.filter(b => b.cat === currentFilter);
+  }
+
+  function renderBizCards() {
+    const filtered = getBizFiltered();
+    if (!filtered.length) {
+      document.getElementById('bizCards').innerHTML = `<div class="empty"><div class="big">🔍</div>Aucune idée ici.</div>`;
+      return;
+    }
+    document.getElementById('bizCards').innerHTML = filtered.map(b => `
+      <div class="card ${b.tried ? 'tried' : ''}">
+        <button class="card-check" onclick="window.toggleTried('${b.id}', ${b.tried})">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#0e0e10" stroke-width="3" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>
+        </button>
+        <div class="card-content">
+          <div class="card-header">
+            <span class="card-emoji">${b.emoji||'💡'}</span>
+            <span class="card-title">${b.name}</span>
+            <span class="card-cat">${b.cat}</span>
+          </div>
+          <div class="card-desc">${b.desc||''}</div>
+          ${b.tried ? '<div class="card-tried-label">✓ Essayé</div>' : ''}
+        </div>
+        <div class="card-actions">
+          <button class="btn-icon" onclick="window.openBizEdit('${b.id}')">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+          </button>
+          <button class="btn-icon delete" onclick="window.deleteBiz('${b.id}')">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+          </button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  window.toggleTried = async function(id, current) {
+    setSyncStatus('syncing');
+    await setDoc(doc(db, 'businesses', id), { tried: !current }, { merge: true });
+  }
+
+  window.deleteBiz = async function(id) {
+    if (!confirm('Supprimer cette idée ?')) return;
+    setSyncStatus('syncing');
+    await deleteDoc(doc(db, 'businesses', id));
+  }
+
+  window.openBizAdd = function() {
+    editingBusinessId = null;
+    document.getElementById('bizModalTitle').innerHTML = 'Nouvelle <span>idée</span>';
+    document.getElementById('fEmoji').value = '';
+    document.getElementById('fName').value  = '';
+    document.getElementById('fCat').value   = 'Autre';
+    document.getElementById('fDesc').value  = '';
+    document.getElementById('bizModal').classList.add('open');
+    setTimeout(() => document.getElementById('fName').focus(), 200);
+  }
+
+  window.openBizEdit = function(id) {
+    const b = businesses.find(x => x.id === id);
+    if (!b) return;
+    editingBusinessId = id;
+    document.getElementById('bizModalTitle').innerHTML = 'Modifier <span>l\'idée</span>';
+    document.getElementById('fEmoji').value = b.emoji||'';
+    document.getElementById('fName').value  = b.name;
+    document.getElementById('fCat').value   = b.cat||'Autre';
+    document.getElementById('fDesc').value  = b.desc||'';
+    document.getElementById('bizModal').classList.add('open');
+  }
+
+  window.closeBizModal = function() {
+    document.getElementById('bizModal').classList.remove('open');
+    editingBusinessId = null;
+  }
+
+  window.saveBiz = async function() {
+    const name = document.getElementById('fName').value.trim();
+    if (!name) { document.getElementById('fName').focus(); return; }
+    setSyncStatus('syncing');
+    const data = {
+      emoji: document.getElementById('fEmoji').value.trim() || '💡',
+      name,
+      cat: document.getElementById('fCat').value,
+      desc: document.getElementById('fDesc').value.trim(),
+      tried: false,
+    };
+    if (editingBusinessId) {
+      await setDoc(doc(db, 'businesses', editingBusinessId), data, { merge: true });
+    } else {
+      data.createdAt = serverTimestamp();
+      await addDoc(collection(db, 'businesses'), data);
+    }
+    window.closeBizModal();
+  }
+
+  // ─────────────────────────────────────────────
+  // ── FINANCE PAGE
+  // ─────────────────────────────────────────────
+  function renderFinancePage() {
+    renderFinanceStats();
+    renderFinanceChart();
+    renderFinanceList();
+  }
+
+  function getBalance() {
+    return transactions.reduce((sum, t) => sum + (t.type === 'income' ? t.amount : -t.amount), 0);
+  }
+  function getTotalIncome() {
+    return transactions.filter(t => t.type === 'income').reduce((s, t) => s + t.amount, 0);
+  }
+  function getTotalExpense() {
+    return transactions.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0);
+  }
+
+  function renderFinanceStats() {
+    const bal = getBalance();
+    const inc = getTotalIncome();
+    const exp = getTotalExpense();
+    const balColor = bal >= 0 ? '#c8f03c' : '#f03c6a';
+    document.getElementById('finStats').innerHTML = `
+      <div class="stat wide"><div class="stat-num" style="color:${balColor}">${bal >= 0 ? '+' : ''}${bal.toFixed(2)} €</div><div class="stat-label">solde total</div></div>
+      <div class="stat"><div class="stat-num" style="color:#c8f03c">+${inc.toFixed(2)} €</div><div class="stat-label">revenus</div></div>
+      <div class="stat"><div class="stat-num" style="color:#f03c6a">-${exp.toFixed(2)} €</div><div class="stat-label">dépenses</div></div>
+    `;
+  }
+
+  function renderFinanceChart() {
+    const canvas = document.getElementById('finChart');
+    if (!canvas) return;
+    if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
+
+    if (chartMode === 'monthly') {
+      // Group by month
+      const months = {};
+      transactions.forEach(t => {
+        const d = t.createdAt?.toDate ? t.createdAt.toDate() : new Date(t.createdAt || Date.now());
+        const key = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+        if (!months[key]) months[key] = { income: 0, expense: 0 };
+        if (t.type === 'income') months[key].income += t.amount;
+        else months[key].expense += t.amount;
+      });
+      const labels = Object.keys(months).sort();
+      const incomes  = labels.map(k => months[k].income);
+      const expenses = labels.map(k => months[k].expense);
+      const balances = labels.map(k => months[k].income - months[k].expense);
+
+      chartInstance = new Chart(canvas, {
+        type: 'bar',
+        data: {
+          labels: labels.map(l => {
+            const [y, m] = l.split('-');
+            return new Date(y, m-1).toLocaleDateString('fr-FR', { month: 'short', year: '2-digit' });
+          }),
+          datasets: [
+            { label: 'Revenus',   data: incomes,   backgroundColor: 'rgba(200,240,60,0.7)',  borderRadius: 6 },
+            { label: 'Dépenses',  data: expenses,  backgroundColor: 'rgba(240,60,106,0.7)',  borderRadius: 6 },
+            { label: 'Solde net', data: balances,  type: 'line', borderColor: '#7c6af7', backgroundColor: 'rgba(124,106,247,0.15)', tension: 0.4, pointRadius: 4, fill: true },
+          ]
+        },
+        options: chartOptions('Évolution mensuelle')
+      });
+    } else {
+      // By category
+      const cats = {};
+      transactions.filter(t => t.type === 'expense').forEach(t => {
+        cats[t.cat] = (cats[t.cat] || 0) + t.amount;
+      });
+      const labels = Object.keys(cats);
+      const values = labels.map(k => cats[k]);
+      const colors = ['#c8f03c','#7c6af7','#f03c6a','#f0a83c','#3cf0c8','#f03cc8','#3c8cf0','#8cf03c'];
+
+      chartInstance = new Chart(canvas, {
+        type: 'doughnut',
+        data: {
+          labels: labels.map(l => {
+            const c = CATEGORIES.find(x => x.id === l);
+            return c ? `${c.emoji} ${c.label}` : l;
+          }),
+          datasets: [{ data: values, backgroundColor: colors.slice(0, values.length), borderWidth: 0, hoverOffset: 8 }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: {
+            legend: { position: 'right', labels: { color: '#e8e8f0', font: { family: 'Syne', size: 12 }, padding: 16 } },
+            title: { display: true, text: 'Dépenses par catégorie', color: '#6b6b80', font: { family: 'Space Mono', size: 11 } }
+          }
+        }
+      });
+    }
+  }
+
+  function chartOptions(title) {
+    return {
+      responsive: true, maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: '#e8e8f0', font: { family: 'Syne', size: 12 } } },
+        title: { display: true, text: title, color: '#6b6b80', font: { family: 'Space Mono', size: 11 } }
+      },
+      scales: {
+        x: { ticks: { color: '#6b6b80', font: { family: 'Space Mono', size: 10 } }, grid: { color: '#2a2a35' } },
+        y: { ticks: { color: '#6b6b80', font: { family: 'Space Mono', size: 10 }, callback: v => v + ' €' }, grid: { color: '#2a2a35' } }
+      }
+    };
+  }
+
+  window.setChartMode = function(mode) {
+    chartMode = mode;
+    document.querySelectorAll('.chart-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+    renderFinanceChart();
+  }
+
+  function renderFinanceList() {
+    const list = [...transactions].reverse().slice(0, 30);
+    if (!list.length) {
+      document.getElementById('finList').innerHTML = `<div class="empty"><div class="big">💸</div>Aucune transaction encore.</div>`;
+      return;
+    }
+    document.getElementById('finList').innerHTML = list.map(t => {
+      const cat = CATEGORIES.find(c => c.id === t.cat);
+      const d = t.createdAt?.toDate ? t.createdAt.toDate() : new Date(t.createdAt || Date.now());
+      const dateStr = d.toLocaleDateString('fr-FR', { day:'2-digit', month:'short', year:'2-digit' });
+      const sign = t.type === 'income' ? '+' : '-';
+      const color = t.type === 'income' ? '#c8f03c' : '#f03c6a';
+      return `
+        <div class="tx-row">
+          <div class="tx-emoji">${cat?.emoji || '📦'}</div>
+          <div class="tx-info">
+            <div class="tx-name">${t.note || cat?.label || 'Transaction'}</div>
+            <div class="tx-meta">${cat?.label || t.cat} · ${dateStr}</div>
+          </div>
+          <div class="tx-amount" style="color:${color}">${sign}${t.amount.toFixed(2)} €</div>
+          <button class="btn-icon delete" onclick="window.deleteTx('${t.id}')">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg>
+          </button>
+        </div>
+      `;
+    }).join('');
+  }
+
+  window.deleteTx = async function(id) {
+    if (!confirm('Supprimer cette transaction ?')) return;
+    setSyncStatus('syncing');
+    await deleteDoc(doc(db, 'transactions', id));
+  }
+
+  // ── Finance modal flow
+  window.openFinModal = function(type) {
+    financeType = type;
+    financeStep = 1;
+    financeAmount = null;
+    document.getElementById('fAmountInput').value = '';
+    document.getElementById('fNote').value = '';
+    document.getElementById('finStep1').style.display = 'block';
+    document.getElementById('finStep2').style.display = 'none';
+    const label = type === 'income' ? '💚 Revenu' : '🔴 Dépense';
+    document.getElementById('finModalTitle').innerHTML = `${label} — <span>montant</span>`;
+    document.getElementById('finModal').classList.add('open');
+    setTimeout(() => document.getElementById('fAmountInput').focus(), 200);
+  }
+
+  window.finNext = function() {
+    const val = parseFloat(document.getElementById('fAmountInput').value.replace(',', '.'));
+    if (!val || val <= 0) { document.getElementById('fAmountInput').focus(); return; }
+    financeAmount = val;
+    financeStep = 2;
+    document.getElementById('finStep1').style.display = 'none';
+    document.getElementById('finStep2').style.display = 'block';
+    const label = financeType === 'income' ? '💚 Revenu' : '🔴 Dépense';
+    document.getElementById('finModalTitle').innerHTML = `${label} — <span>catégorie</span>`;
+    renderCatButtons();
+  }
+
+  function renderCatButtons() {
+    document.getElementById('catButtons').innerHTML = CATEGORIES.map(c => `
+      <button class="cat-btn" onclick="window.saveTx('${c.id}')">${c.emoji}<span>${c.label}</span></button>
+    `).join('');
+  }
+
+  window.saveTx = async function(catId) {
+    setSyncStatus('syncing');
+    const note = document.getElementById('fNote').value.trim();
+    await addDoc(collection(db, 'transactions'), {
+      type: financeType,
+      amount: financeAmount,
+      cat: catId,
+      note: note || null,
+      createdAt: serverTimestamp(),
+    });
+    window.closeFinModal();
+  }
+
+  window.closeFinModal = function() {
+    document.getElementById('finModal').classList.remove('open');
+  }
+
+  // ── Keyboard
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { window.closeBizModal(); window.closeFinModal(); }
+    if (e.key === 'Enter' && document.getElementById('finModal').classList.contains('open') && financeStep === 1) {
+      window.finNext();
+    }
+  });
+
+  // ── Close on overlay click
+  document.getElementById('bizModal').addEventListener('click', e => { if (e.target === e.currentTarget) window.closeBizModal(); });
+  document.getElementById('finModal').addEventListener('click', e => { if (e.target === e.currentTarget) window.closeFinModal(); });
+
+  // ── Init
+  setSyncStatus('syncing');
+  startListeners();
+  window.goTo('business');
+</script>
+<style>
+  :root {
+    --bg: #0e0e10;
+    --surface: #16161a;
+    --surface2: #1e1e24;
+    --border: #2a2a35;
+    --accent: #c8f03c;
+    --accent2: #7c6af7;
+    --text: #e8e8f0;
+    --muted: #6b6b80;
+    --danger: #f03c6a;
+    --green: #c8f03c;
+    --red: #f03c6a;
+    --tried: #1a2e10;
+    --tried-border: #3a6010;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Syne', sans-serif; min-height: 100vh; padding-bottom: 7rem; }
+
+  /* ── TOPBAR */
+  .topbar {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(14,14,16,0.92); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0.9rem 1.5rem; gap: 1rem;
+  }
+  .topbar-logo { font-size: 1.1rem; font-weight: 800; letter-spacing: -0.03em; }
+  .topbar-logo span { color: var(--accent); }
+  .sync-pill {
+    display: flex; align-items: center; gap: 0.45rem;
+    font-family: 'Space Mono', monospace; font-size: 0.65rem; color: var(--muted);
+    background: var(--surface); border: 1px solid var(--border);
+    padding: 0.35rem 0.75rem; border-radius: 999px;
+  }
+  #syncDot { width: 6px; height: 6px; border-radius: 50%; transition: background 0.4s; }
+
+  /* ── NAV */
+  .nav { display: flex; gap: 0.5rem; padding: 1.2rem 1.5rem 0; max-width: 820px; margin: 0 auto; }
+  .nav-btn {
+    font-family: 'Syne', sans-serif; font-weight: 700; font-size: 0.85rem;
+    padding: 0.5rem 1.2rem; border-radius: 999px;
+    border: 1px solid var(--border); background: transparent; color: var(--muted);
+    cursor: pointer; transition: all 0.2s;
+  }
+  .nav-btn.active { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+  .nav-btn:hover:not(.active) { color: var(--text); border-color: var(--text); }
+
+  /* ── MAIN */
+  .page { max-width: 820px; margin: 0 auto; padding: 1.5rem; }
+  .page-header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 1.5rem; flex-wrap: wrap; gap: 1rem; }
+  .page-header h2 { font-size: clamp(1.6rem, 5vw, 2.4rem); font-weight: 800; letter-spacing: -0.03em; }
+  .page-header h2 span { color: var(--accent); }
+  .page-header p { color: var(--muted); font-family: 'Space Mono', monospace; font-size: 0.7rem; margin-top: 0.3rem; }
+
+  /* ── STATS */
+  .stats { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
+  .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 0.8rem 1.2rem; flex: 1; min-width: 90px; }
+  .stat.wide { flex: 2; min-width: 160px; }
+  .stat-num { font-size: 1.6rem; font-weight: 800; color: var(--accent); line-height: 1; }
+  .stat-label { font-family: 'Space Mono', monospace; font-size: 0.62rem; color: var(--muted); margin-top: 0.2rem; }
+
+  /* ── FILTERS */
+  .filters { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-bottom: 1.2rem; }
+  .filter-btn {
+    font-family: 'Space Mono', monospace; font-size: 0.68rem;
+    padding: 0.3rem 0.85rem; border-radius: 999px;
+    border: 1px solid var(--border); background: transparent; color: var(--muted);
+    cursor: pointer; transition: all 0.2s;
+  }
+  .filter-btn.active { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 700; }
+  .filter-btn:hover:not(.active) { border-color: var(--accent); color: var(--accent); }
+
+  /* ── CARDS */
+  .cards { display: flex; flex-direction: column; gap: 0.65rem; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 1.1rem 1.3rem; display: flex; align-items: center; gap: 1rem;
+    transition: all 0.2s; animation: slideIn 0.25s ease both; position: relative; overflow: hidden;
+  }
+  .card::before {
+    content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
+    background: var(--accent2); border-radius: 3px 0 0 3px; opacity: 0; transition: opacity 0.2s;
+  }
+  .card:hover::before { opacity: 1; }
+  .card.tried { background: var(--tried); border-color: var(--tried-border); opacity: 0.8; }
+  @keyframes slideIn { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:translateY(0); } }
+
+  .card-check {
+    width: 22px; height: 22px; border-radius: 6px; border: 2px solid var(--border);
+    cursor: pointer; flex-shrink: 0; display: flex; align-items: center; justify-content: center;
+    transition: all 0.2s; background: transparent;
+  }
+  .card.tried .card-check { background: var(--accent); border-color: var(--accent); }
+  .card-check svg { display: none; }
+  .card.tried .card-check svg { display: block; }
+  .card-check:hover { border-color: var(--accent); transform: scale(1.1); }
+
+  .card-content { flex: 1; min-width: 0; }
+  .card-header { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+  .card-emoji { font-size: 1.1rem; }
+  .card-title { font-size: 0.95rem; font-weight: 700; }
+  .card.tried .card-title { text-decoration: line-through; color: var(--muted); }
+  .card-cat { font-family: 'Space Mono', monospace; font-size: 0.58rem; padding: 0.12rem 0.45rem; border-radius: 999px; background: var(--surface2); border: 1px solid var(--border); color: var(--muted); }
+  .card-desc { margin-top: 0.3rem; font-size: 0.8rem; color: var(--muted); line-height: 1.5; }
+  .card-tried-label { font-family: 'Space Mono', monospace; font-size: 0.6rem; color: var(--accent); margin-top: 0.25rem; }
+  .card-actions { display: flex; gap: 0.35rem; flex-shrink: 0; opacity: 0; transition: opacity 0.2s; }
+  .card:hover .card-actions { opacity: 1; }
+
+  /* ── ICON BTN */
+  .btn-icon {
+    width: 30px; height: 30px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--surface2); color: var(--muted); cursor: pointer;
+    display: flex; align-items: center; justify-content: center; transition: all 0.2s; flex-shrink: 0;
+  }
+  .btn-icon:hover { border-color: var(--accent2); color: var(--accent2); }
+  .btn-icon.delete:hover { border-color: var(--red); color: var(--red); }
+
+  /* ── FINANCE */
+  .fin-actions { display: flex; gap: 0.75rem; margin-bottom: 1.8rem; flex-wrap: wrap; }
+  .fin-btn {
+    flex: 1; min-width: 140px; padding: 1rem 1.5rem; border-radius: 14px; border: none;
+    font-family: 'Syne', sans-serif; font-size: 1rem; font-weight: 700; cursor: pointer;
+    transition: all 0.2s; display: flex; align-items: center; justify-content: center; gap: 0.5rem;
+  }
+  .fin-btn.income { background: rgba(200,240,60,0.15); color: var(--green); border: 1px solid rgba(200,240,60,0.3); }
+  .fin-btn.income:hover { background: rgba(200,240,60,0.25); transform: translateY(-2px); }
+  .fin-btn.expense { background: rgba(240,60,106,0.15); color: var(--red); border: 1px solid rgba(240,60,106,0.3); }
+  .fin-btn.expense:hover { background: rgba(240,60,106,0.25); transform: translateY(-2px); }
+
+  /* ── CHART */
+  .chart-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 1.2rem; margin-bottom: 1.5rem; }
+  .chart-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1rem; flex-wrap: wrap; gap: 0.5rem; }
+  .chart-title { font-family: 'Space Mono', monospace; font-size: 0.7rem; color: var(--muted); }
+  .chart-tabs { display: flex; gap: 0.35rem; }
+  .chart-btn {
+    font-family: 'Space Mono', monospace; font-size: 0.65rem; padding: 0.3rem 0.75rem;
+    border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; transition: all 0.2s;
+  }
+  .chart-btn.active { background: var(--accent2); color: #fff; border-color: var(--accent2); }
+  .chart-canvas-wrap { height: 240px; position: relative; }
+
+  /* ── TX LIST */
+  .tx-section { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }
+  .tx-section-header { padding: 1rem 1.2rem; border-bottom: 1px solid var(--border); font-family: 'Space Mono', monospace; font-size: 0.7rem; color: var(--muted); }
+  .tx-row {
+    display: flex; align-items: center; gap: 0.9rem; padding: 0.85rem 1.2rem;
+    border-bottom: 1px solid var(--border); transition: background 0.15s;
+  }
+  .tx-row:last-child { border-bottom: none; }
+  .tx-row:hover { background: var(--surface2); }
+  .tx-emoji { font-size: 1.3rem; flex-shrink: 0; }
+  .tx-info { flex: 1; min-width: 0; }
+  .tx-name { font-size: 0.88rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tx-meta { font-family: 'Space Mono', monospace; font-size: 0.6rem; color: var(--muted); margin-top: 0.1rem; }
+  .tx-amount { font-size: 0.95rem; font-weight: 700; flex-shrink: 0; font-family: 'Space Mono', monospace; }
+
+  /* ── FAB */
+  .fab {
+    position: fixed; bottom: 2rem; right: 2rem;
+    background: var(--accent); color: var(--bg); border: none; border-radius: 14px;
+    padding: 0.85rem 1.3rem; font-family: 'Syne', sans-serif; font-size: 0.9rem; font-weight: 700;
+    cursor: pointer; display: flex; align-items: center; gap: 0.5rem;
+    box-shadow: 0 4px 24px rgba(200,240,60,0.3); transition: all 0.2s; z-index: 100;
+  }
+  .fab:hover { transform: translateY(-2px); box-shadow: 0 8px 32px rgba(200,240,60,0.4); }
+
+  /* ── MODAL */
+  .modal-overlay {
+    position: fixed; inset: 0; background: rgba(14,14,16,0.88); backdrop-filter: blur(10px);
+    z-index: 200; display: flex; align-items: center; justify-content: center; padding: 1rem;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s;
+  }
+  .modal-overlay.open { opacity: 1; pointer-events: all; }
+  .modal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
+    padding: 2rem; width: 100%; max-width: 480px;
+    transform: translateY(16px); transition: transform 0.25s;
+  }
+  .modal-overlay.open .modal { transform: translateY(0); }
+  .modal h2 { font-size: 1.3rem; font-weight: 800; margin-bottom: 1.4rem; }
+  .modal h2 span { color: var(--accent); }
+
+  .form-group { margin-bottom: 1rem; }
+  .form-group label { display: block; font-family: 'Space Mono', monospace; font-size: 0.68rem; color: var(--muted); margin-bottom: 0.35rem; }
+  .form-group input, .form-group textarea, .form-group select {
+    width: 100%; background: var(--surface2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 0.65rem 0.9rem; color: var(--text); font-family: 'Syne', sans-serif; font-size: 0.9rem;
+    outline: none; transition: border-color 0.2s;
+  }
+  .form-group input:focus, .form-group textarea:focus, .form-group select:focus { border-color: var(--accent); }
+  .form-group textarea { resize: vertical; min-height: 70px; }
+  .form-group select option { background: var(--surface2); }
+
+  .amount-input-wrap { position: relative; }
+  .amount-input-wrap input { font-size: 1.6rem; font-weight: 800; text-align: center; padding: 1rem; }
+  .amount-unit { position: absolute; right: 1rem; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 1.2rem; font-weight: 700; pointer-events: none; }
+
+  .cat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.6rem; }
+  .cat-btn {
+    background: var(--surface2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 0.75rem 0.9rem; cursor: pointer; transition: all 0.2s;
+    display: flex; align-items: center; gap: 0.6rem;
+    font-family: 'Syne', sans-serif; font-size: 0.82rem; font-weight: 600; color: var(--text);
+    text-align: left;
+  }
+  .cat-btn:hover { border-color: var(--accent2); background: rgba(124,106,247,0.1); color: #fff; }
+  .cat-btn span { font-size: 0.8rem; }
+
+  .modal-actions { display: flex; gap: 0.6rem; margin-top: 1.4rem; }
+  .btn { flex: 1; padding: 0.75rem; border-radius: 10px; border: none; font-family: 'Syne', sans-serif; font-size: 0.9rem; font-weight: 700; cursor: pointer; transition: all 0.2s; }
+  .btn-primary { background: var(--accent); color: var(--bg); }
+  .btn-primary:hover { opacity: 0.9; transform: translateY(-1px); }
+  .btn-secondary { background: var(--surface2); color: var(--muted); border: 1px solid var(--border); }
+  .btn-secondary:hover { color: var(--text); }
+
+  .empty { text-align: center; padding: 3rem 2rem; color: var(--muted); font-family: 'Space Mono', monospace; font-size: 0.78rem; }
+  .empty .big { font-size: 2.5rem; margin-bottom: 0.75rem; }
+
+  @media (max-width: 520px) {
+    .topbar { padding: 0.75rem 1rem; }
+    .page { padding: 1rem; }
+    .cat-grid { grid-template-columns: 1fr 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- TOPBAR -->
+<div class="topbar">
+  <div class="topbar-logo">Victor<span>.</span></div>
+  <div class="sync-pill">
+    <div id="syncDot" style="background:#f0a83c"></div>
+    <span id="syncTxt">connexion…</span>
+  </div>
+</div>
+
+<!-- NAV -->
+<div class="nav">
+  <button class="nav-btn" data-page="business" onclick="goTo('business')">💡 Business</button>
+  <button class="nav-btn" data-page="finance"  onclick="goTo('finance')">💰 Finances</button>
+</div>
+
+<!-- ═══════════════════════════════════════ -->
+<!-- PAGE BUSINESS -->
+<!-- ═══════════════════════════════════════ -->
+<div class="page" id="pageBusiness" style="display:none">
+  <div class="page-header">
+    <div>
+      <h2>Mes idées <span>business</span></h2>
+      <p>Synchronisé en temps réel · Firebase</p>
+    </div>
+  </div>
+  <div class="stats" id="bizStats"></div>
+  <div class="filters" id="bizFilters"></div>
+  <div class="cards" id="bizCards"></div>
+</div>
+
+<!-- ═══════════════════════════════════════ -->
+<!-- PAGE FINANCE -->
+<!-- ═══════════════════════════════════════ -->
+<div class="page" id="pageFinance" style="display:none">
+  <div class="page-header">
+    <div>
+      <h2>Mes <span>finances</span></h2>
+      <p>Suivi des revenus & dépenses · Firebase</p>
+    </div>
+  </div>
+
+  <div class="stats" id="finStats"></div>
+
+  <div class="fin-actions">
+    <button class="fin-btn income"  onclick="openFinModal('income')">＋ Revenu</button>
+    <button class="fin-btn expense" onclick="openFinModal('expense')">－ Dépense</button>
+  </div>
+
+  <div class="chart-wrap">
+    <div class="chart-header">
+      <span class="chart-title">STATISTIQUES</span>
+      <div class="chart-tabs">
+        <button class="chart-btn active" data-mode="monthly"  onclick="setChartMode('monthly')">Mensuel</button>
+        <button class="chart-btn"        data-mode="category" onclick="setChartMode('category')">Catégories</button>
+      </div>
+    </div>
+    <div class="chart-canvas-wrap">
+      <canvas id="finChart"></canvas>
+    </div>
+  </div>
+
+  <div class="tx-section">
+    <div class="tx-section-header">TRANSACTIONS RÉCENTES</div>
+    <div id="finList"></div>
+  </div>
+</div>
+
+<!-- FAB Business -->
+<button class="fab" id="fabBiz" onclick="openBizAdd()" style="display:none">
+  <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+  Ajouter
+</button>
+
+<!-- ── MODAL BUSINESS -->
+<div class="modal-overlay" id="bizModal">
+  <div class="modal">
+    <h2 id="bizModalTitle">Nouvelle <span>idée</span></h2>
+    <div class="form-group">
+      <label>EMOJI</label>
+      <input type="text" id="fEmoji" maxlength="2" placeholder="💡">
+    </div>
+    <div class="form-group">
+      <label>NOM *</label>
+      <input type="text" id="fName" placeholder="ex: Prompt Engineering">
+    </div>
+    <div class="form-group">
+      <label>CATÉGORIE</label>
+      <select id="fCat">
+        <option>Création de contenu</option>
+        <option>Services digitaux</option>
+        <option>Produits numériques</option>
+        <option>IA</option>
+        <option>Formation</option>
+        <option>Revenus passifs</option>
+        <option>Autre</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label>DESCRIPTION</label>
+      <textarea id="fDesc" placeholder="Comment ça marche, où vendre…"></textarea>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="closeBizModal()">Annuler</button>
+      <button class="btn btn-primary" onclick="saveBiz()">Sauvegarder</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── MODAL FINANCE -->
+<div class="modal-overlay" id="finModal">
+  <div class="modal">
+    <h2 id="finModalTitle">Montant</h2>
+
+    <!-- Step 1 : montant -->
+    <div id="finStep1">
+      <div class="form-group">
+        <label>COMBIEN ?</label>
+        <div class="amount-input-wrap">
+          <input type="number" id="fAmountInput" placeholder="0.00" min="0" step="0.01">
+          <span class="amount-unit">€</span>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>NOTE (optionnel)</label>
+        <input type="text" id="fNote" placeholder="ex: client Dupont, courses Lidl…">
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" onclick="closeFinModal()">Annuler</button>
+        <button class="btn btn-primary" onclick="finNext()">Suivant →</button>
+      </div>
+    </div>
+
+    <!-- Step 2 : catégorie -->
+    <div id="finStep2" style="display:none">
+      <p style="font-family:'Space Mono',monospace;font-size:0.7rem;color:var(--muted);margin-bottom:1rem;">CHOISIR UNE CATÉGORIE</p>
+      <div class="cat-grid" id="catButtons"></div>
+      <div class="modal-actions" style="margin-top:1rem">
+        <button class="btn btn-secondary" onclick="closeFinModal()">Annuler</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // Show/hide FAB based on page
+  const origGoTo = window.goTo;
+  window.goTo = function(page) {
+    origGoTo(page);
+    document.getElementById('fabBiz').style.display = page === 'business' ? 'flex' : 'none';
+  }
+</script>
+
+</body>
+</html>
